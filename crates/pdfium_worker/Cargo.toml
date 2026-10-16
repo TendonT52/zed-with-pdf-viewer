@@ -1,0 +1,20 @@
+[package]
+name = "pdfium_worker"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0 OR GPL-3.0-or-later"
+description = "A dedicated Pdfium thread that parses PDF documents once and renders page tiles on demand"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/pdfium_worker.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+# The default features add the `image` crate integration, which the worker doesn't use.
+pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }

@@ -161,6 +161,8 @@ members = [
     "crates/outline_panel",
     "crates/path",
     "crates/paths",
+    "crates/pdf_viewer",
+    "crates/pdfium_worker",
     "crates/picker",
     "crates/picker_preview",
     "crates/platform_title_bar",
@@ -433,6 +435,8 @@ outline = { path = "crates/outline" }
 outline_panel = { path = "crates/outline_panel" }
 path = { path = "crates/path" }
 paths = { path = "crates/paths" }
+pdf_viewer = { path = "crates/pdf_viewer" }
+pdfium_worker = { path = "crates/pdfium_worker" }
 perf = { path = "tooling/perf", default-features = false }
 picker = { path = "crates/picker" }
 picker_preview = { path = "crates/picker_preview" }
