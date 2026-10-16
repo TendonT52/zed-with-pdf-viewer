@@ -10,7 +10,8 @@ use futures::{
     AsyncReadExt as _, FutureExt as _, StreamExt as _,
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
 };
-use gpui::{AppContext as _, AsyncApp, Task};
+use gpui::{App, AppContext as _, AsyncApp, Global, Task};
+use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::Envelope;
 use util::command::Child;
 
@@ -19,6 +20,39 @@ pub mod docker;
 pub mod mock;
 pub mod ssh;
 pub mod wsl;
+
+/// The release of a fork of Zed that publishes its own remote servers, for example
+/// `1.24.4-pdf.1`. `auto_update` sets it at startup from what the build was configured
+/// with, so changing it rebuilds only the few crates above `auto_update`.
+pub struct ForkRemoteServerRelease(pub semver::Version);
+
+impl Global for ForkRemoteServerRelease {}
+
+/// Returns the release channel and version of the remote server this build installs.
+///
+/// Fork builds run on the dev channel, which never downloads a server, so they install
+/// the server published with their fork release instead, as a stable one: the host
+/// then keeps it under a name that changes with every fork release, and the auto
+/// updater (`ForkRelease`) resolves it to the fork's releases instead of zed.dev.
+fn remote_server_release(cx: &App) -> (ReleaseChannel, semver::Version) {
+    fork_remote_server_release(
+        cx.try_global::<ForkRemoteServerRelease>()
+            .map(|release| release.0.clone()),
+        ReleaseChannel::global(cx),
+        AppVersion::global(cx),
+    )
+}
+
+fn fork_remote_server_release(
+    fork_release: Option<semver::Version>,
+    client_channel: ReleaseChannel,
+    client_version: semver::Version,
+) -> (ReleaseChannel, semver::Version) {
+    match fork_release {
+        Some(fork_version) => (ReleaseChannel::Stable, fork_version),
+        None => (client_channel, client_version),
+    }
+}
 
 /// Parses the output of `uname -sm` to determine the remote platform.
 /// Takes the last line to skip possible shell initialization output.
@@ -525,6 +559,30 @@ async fn which(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fork_builds_install_the_server_of_their_fork_release() {
+        let version = semver::Version::parse("1.24.4+dev.243d3bc").unwrap();
+        assert_eq!(
+            super::fork_remote_server_release(
+                Some(semver::Version::parse("1.24.4-pdf.2").unwrap()),
+                release_channel::ReleaseChannel::Dev,
+                version.clone()
+            ),
+            (
+                release_channel::ReleaseChannel::Stable,
+                semver::Version::parse("1.24.4-pdf.2").unwrap()
+            )
+        );
+        assert_eq!(
+            super::fork_remote_server_release(
+                None,
+                release_channel::ReleaseChannel::Dev,
+                version.clone()
+            ),
+            (release_channel::ReleaseChannel::Dev, version)
+        );
+    }
+
     use super::*;
 
     #[test]
