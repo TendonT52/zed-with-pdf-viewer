@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Builds the fork's remote server for every platform a release publishes.
+#
+# Usage: script/pdf-viewer/build-remote-server <release> [output-dir]
+#   release     The fork release the servers belong to, for example 1.24.4-pdf.1.
+#   output-dir  Where to write zed-remote-server-<os>-<arch>.gz (default: target/pdf-viewer).
+#
+# The app installs the server published with its own release (see ForkRelease in
+# crates/auto_update), so every release must publish these three archives.
+# Linux servers are static musl binaries cross-compiled with cargo-zigbuild, as
+# Zed's own ZED_BUILD_REMOTE_SERVER development builds do; macOS servers are built
+# natively. Intel Macs aren't supported, so there is no x86_64 macOS server.
+# Needs zig, cargo-zigbuild and three rustup targets (see MAINTAINING.md).
+set -euo pipefail
+
+# Parsed as one block so editing this file while it runs can't change what runs.
+{
+fail() {
+    echo "build-remote-server: $*" >&2
+    exit 1
+}
+
+release="${1:-}"
+output_dir="${2:-target/pdf-viewer}"
+[[ "${release}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-pdf\.[0-9]+$ ]] ||
+    fail "usage: $(basename "$0") <release like 1.24.4-pdf.1> [output-dir]"
+
+cd "$(dirname "$0")/../.."
+
+# A toolchain's own cargo skips the library path rustup's proxy sets, so rust-objcopy
+# can't load libLLVM.dylib and every release build warns that stripping failed.
+if [[ "$(command -v cargo)" == */toolchains/*/bin/cargo ]]; then
+    echo "$(basename "$0"): run cargo through rustup's proxies, not $(command -v cargo)" >&2
+    echo "(Homebrew's rustup is keg-only: put /opt/homebrew/opt/rustup/bin on PATH)" >&2
+    exit 1
+fi
+command -v zig >/dev/null || fail "install zig first: brew install zig"
+command -v cargo-zigbuild >/dev/null || fail "install cargo-zigbuild first: cargo install --locked cargo-zigbuild"
+
+# The server runs as a stable one, with the same data paths on the host as Zed's own.
+export ZED_RELEASE_CHANNEL=stable
+# Upstream's release profile (thin LTO, one codegen unit), unlike bundle-mac's quick
+# one: every host downloads and keeps the server, so its size matters more than
+# the build time, and it then matches the size of Zed's own server.
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-0}"
+export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
+export CARGO_INCREMENTAL=0
+# Its own target directory, so the app's dev-channel build and this stable one
+# don't keep rebuilding each other's crates.
+target_dir="target/pdf-viewer-remote-server"
+mkdir -p "${output_dir}"
+
+targets=(
+    "x86_64-unknown-linux-musl linux x86_64"
+    "aarch64-unknown-linux-musl linux aarch64"
+    "aarch64-apple-darwin macos aarch64"
+)
+for target in "${targets[@]}"; do
+    read -r triple os arch <<<"${target}"
+    rustup target add "${triple}" >/dev/null
+    echo "==> Building the remote server for ${triple}"
+    if [[ "${os}" == linux ]]; then
+        RUSTFLAGS="-C target-feature=+crt-static" \
+            cargo zigbuild --release --package remote_server --target "${triple}" --target-dir "${target_dir}"
+    else
+        # The macOS server includes GPUI's macOS platform, which compiles Metal shaders
+        # with Xcode's compiler; without it, compile them at runtime as bundle-mac does.
+        features=()
+        if ! xcrun --find metal >/dev/null 2>&1; then
+            features=(--features gpui_platform/runtime_shaders)
+        fi
+        cargo build --release --package remote_server --target "${triple}" --target-dir "${target_dir}" \
+            "${features[@]+"${features[@]}"}"
+    fi
+
+    binary="${target_dir}/${triple}/release/remote_server"
+    description="$(file -b "${binary}")"
+    case "${os}-${arch}" in
+        linux-x86_64) expected="ELF 64-bit*x86-64*static*" ;;
+        linux-aarch64) expected="ELF 64-bit*ARM aarch64*static*" ;;
+        macos-aarch64) expected="Mach-O 64-bit executable arm64*" ;;
+    esac
+    # shellcheck disable=SC2053 # $expected is a glob on purpose.
+    [[ "${description}" == ${expected} ]] || fail "${binary} is not a ${os} ${arch} server: ${description}"
+    if [[ "${triple}" == "$(rustc -vV | sed -n 's/^host: //p')" ]]; then
+        "${binary}" version >/dev/null || fail "${binary} doesn't run"
+    fi
+
+    archive="${output_dir}/zed-remote-server-${os}-${arch}.gz"
+    gzip --best --stdout "${binary}" >"${archive}"
+    echo "${archive}: ${description%%,*}"
+done
+
+exit
+}
