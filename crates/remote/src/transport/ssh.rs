@@ -824,8 +824,7 @@ impl SshRemoteConnection {
             ssh_default_system_shell,
         };
 
-        let (release_channel, version) =
-            cx.update(|cx| (ReleaseChannel::global(cx), AppVersion::global(cx)));
+        let (release_channel, version) = cx.update(|cx| super::remote_server_release(cx));
         this.remote_binary_path = Some(
             this.ensure_server_binary(&delegate, release_channel, version, cx)
                 .await?,
@@ -867,7 +866,11 @@ impl SshRemoteConnection {
                 true,
             )
             .await
-            .is_ok();
+            // Some SSH servers, such as Tailscale SSH on macOS, report success for a
+            // command that doesn't exist, so the server only counts as installed when
+            // it printed its version. Otherwise Zed would skip installing it and then
+            // wait forever for a server that isn't there.
+            .is_ok_and(|output| !output.trim().is_empty());
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
