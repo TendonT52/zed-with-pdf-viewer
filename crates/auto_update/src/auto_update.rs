@@ -29,7 +29,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use util::command::new_command;
+use util::{ResultExt as _, command::new_command};
 use workspace::Workspace;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
@@ -183,6 +183,7 @@ pub struct AutoUpdater {
     current_version: Version,
     client: Arc<Client>,
     pending_poll: Option<Task<Option<()>>>,
+    fork_release: Option<ForkRelease>,
     quit_subscription: Option<gpui::Subscription>,
     update_check_type: UpdateCheckType,
     _wake_subscription: gpui::Subscription,
@@ -193,6 +194,76 @@ pub struct AutoUpdater {
 pub struct ReleaseAsset {
     pub version: String,
     pub url: String,
+}
+
+/// A fork of Zed that publishes its own releases, set when the app is built.
+///
+/// `ZED_FORK_RELEASE` is the fork's release, such as `1.24.4-pdf.1`, and
+/// `ZED_FORK_RELEASES_URL` is where its releases are published, laid out like a
+/// GitHub repository's releases page. Such a build updates itself and installs
+/// remote servers from there instead of from zed.dev, whatever its release channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForkRelease {
+    pub version: Version,
+    pub releases_url: String,
+}
+
+impl ForkRelease {
+    fn from_build() -> Option<Self> {
+        let version = option_env!("ZED_FORK_RELEASE")?;
+        let releases_url = option_env!("ZED_FORK_RELEASES_URL")?;
+        let version = version
+            .parse()
+            .with_context(|| format!("invalid ZED_FORK_RELEASE {version:?}"))
+            .log_err()?;
+        Some(Self {
+            version,
+            releases_url: releases_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub fn current(cx: &App) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(tests::ForkReleaseOverride(release)) =
+            cx.try_global::<tests::ForkReleaseOverride>()
+        {
+            return release.clone();
+        }
+        Self::from_build()
+    }
+
+    /// The manifest of the latest release's app for a platform. GitHub redirects
+    /// `latest/download` to the newest release that isn't a pre-release.
+    fn update_manifest_url(&self, os: &str, arch: &str) -> String {
+        format!(
+            "{}/latest/download/update-{os}-{arch}.json",
+            self.releases_url
+        )
+    }
+
+    /// The remote server built with this release, which must match the app exactly.
+    fn remote_server_asset(&self, os: &str, arch: &str) -> ReleaseAsset {
+        ReleaseAsset {
+            version: self.version.to_string(),
+            url: format!(
+                "{}/download/v{}/zed-remote-server-{os}-{arch}.gz",
+                self.releases_url, self.version
+            ),
+        }
+    }
+
+    fn release_notes_url(&self) -> String {
+        format!("{}/tag/v{}", self.releases_url, self.version)
+    }
+}
+
+/// Whether this build checks for updates: release channels other than dev do,
+/// and so do fork builds, which run on the dev channel so that zed.dev never
+/// replaces them with stock Zed.
+fn updates_enabled(cx: &App) -> bool {
+    ReleaseChannel::try_global(cx).is_some_and(|channel| channel.poll_for_updates())
+        || ForkRelease::current(cx).is_some()
 }
 
 struct MacOsUnmounter<'a> {
@@ -274,17 +345,17 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     })
     .detach();
 
+    if let Some(fork_release) = ForkRelease::current(cx) {
+        cx.set_global(remote::ForkRemoteServerRelease(fork_release.version));
+    }
+
     let version = release_channel::AppVersion::global(cx);
     let auto_updater = cx.new(|cx| {
         let updater = AutoUpdater::new(version, client, cx);
 
-        let poll_for_updates = ReleaseChannel::try_global(cx)
-            .map(|channel| channel.poll_for_updates())
-            .unwrap_or(false);
-
         if option_env!("ZED_UPDATE_EXPLANATION").is_none()
             && env::var("ZED_UPDATE_EXPLANATION").is_err()
-            && poll_for_updates
+            && updates_enabled(cx)
         {
             let mut update_subscription = AutoUpdateSetting::get_global(cx)
                 .0
@@ -322,10 +393,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
         return;
     }
 
-    if !ReleaseChannel::try_global(cx)
-        .map(|channel| channel.poll_for_updates())
-        .unwrap_or(false)
-    {
+    if !updates_enabled(cx) {
         return;
     }
 
@@ -343,6 +411,9 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
 }
 
 pub fn release_notes_url(cx: &mut App) -> Option<String> {
+    if let Some(fork_release) = ForkRelease::current(cx) {
+        return Some(fork_release.release_notes_url());
+    }
     let release_channel = ReleaseChannel::try_global(cx)?;
     let url = match release_channel {
         ReleaseChannel::Stable | ReleaseChannel::Preview => {
@@ -462,6 +533,7 @@ impl AutoUpdater {
         Self {
             status: AutoUpdateStatus::Idle,
             current_version,
+            fork_release: ForkRelease::current(cx),
             client,
             pending_poll: None,
             quit_subscription,
@@ -683,7 +755,12 @@ impl AutoUpdater {
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
-        let client = this.read_with(cx, |this, _| this.client.clone());
+        let (client, fork_release) = this.read_with(cx, |this, _| {
+            (this.client.clone(), this.fork_release.clone())
+        });
+        if let Some(fork_release) = fork_release {
+            return Self::get_fork_release_asset(&client, &fork_release, asset, os, arch).await;
+        }
 
         let (system_id, metrics_id, is_staff) = if client.telemetry().metrics_enabled() {
             (
@@ -737,6 +814,40 @@ impl AutoUpdater {
         })
     }
 
+    async fn get_fork_release_asset(
+        client: &Client,
+        fork_release: &ForkRelease,
+        asset: &str,
+        os: &str,
+        arch: &str,
+    ) -> Result<ReleaseAsset> {
+        match asset {
+            "zed-remote-server" => Ok(fork_release.remote_server_asset(os, arch)),
+            "zed" => {
+                let url = fork_release.update_manifest_url(os, arch);
+                let mut response = client
+                    .http_client()
+                    .get(&url, Default::default(), true)
+                    .await
+                    .with_context(|| format!("fetching {url}"))?;
+                let mut body = Vec::new();
+                response.body_mut().read_to_end(&mut body).await?;
+                anyhow::ensure!(
+                    response.status().is_success(),
+                    "failed to fetch {url}: {}",
+                    response.status()
+                );
+                serde_json::from_slice(&body).with_context(|| {
+                    format!(
+                        "error deserializing {url}: {:?}",
+                        String::from_utf8_lossy(&body)
+                    )
+                })
+            }
+            asset => anyhow::bail!("fork releases don't publish {asset}"),
+        }
+    }
+
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
         let (client, installed_version, previous_status, release_channel) =
             this.read_with(cx, |this, cx| {
@@ -760,13 +871,25 @@ impl AutoUpdater {
             Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
         let fetched_version = fetched_release_data.clone().version;
         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
-        let newer_version = Self::check_if_fetched_version_is_newer(
-            release_channel,
-            app_commit_sha,
-            installed_version,
-            fetched_version,
-            previous_status.clone(),
-        )?;
+        let fork_version = this.read_with(cx, |this, _| {
+            this.fork_release
+                .as_ref()
+                .map(|fork_release| fork_release.version.clone())
+        });
+        let newer_version = match fork_version {
+            Some(fork_version) => Self::check_if_fetched_fork_release_is_newer(
+                fork_version,
+                fetched_version,
+                previous_status.clone(),
+            )?,
+            None => Self::check_if_fetched_version_is_newer(
+                release_channel,
+                app_commit_sha,
+                installed_version,
+                fetched_version,
+                previous_status.clone(),
+            )?,
+        };
 
         let Some(newer_version) = newer_version else {
             this.update(cx, |this, cx| {
@@ -899,6 +1022,21 @@ impl AutoUpdater {
                 ))
             }
         }
+    }
+
+    /// Fork releases differ only in their pre-release part (`1.24.4-pdf.1`,
+    /// `1.24.4-pdf.2`), so unlike Zed's own versions they are compared whole.
+    fn check_if_fetched_fork_release_is_newer(
+        installed_version: Version,
+        fetched_version: String,
+        status: AutoUpdateStatus,
+    ) -> Result<Option<Version>> {
+        let fetched_version = fetched_version.parse::<Version>()?;
+        let current_version = match status {
+            AutoUpdateStatus::Updated { version } => version,
+            _ => installed_version,
+        };
+        Ok((fetched_version > current_version).then_some(fetched_version))
     }
 
     fn check_dependencies() -> Result<()> {
@@ -1383,6 +1521,9 @@ mod tests {
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
 
+    pub(super) struct ForkReleaseOverride(pub Option<ForkRelease>);
+    impl Global for ForkReleaseOverride {}
+
     #[gpui::test]
     fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1508,6 +1649,162 @@ mod tests {
         let path = path.unwrap();
         assert_eq!(path, tmp_dir.path().join("zed"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+    }
+
+    #[gpui::test]
+    async fn test_fork_build_updates_from_its_own_releases(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let release_available = Arc::new(AtomicBool::new(false));
+        let manifest_path = format!("/fork/releases/latest/download/update-{OS}-{ARCH}.json");
+
+        cx.update(|cx| {
+            settings::init(cx);
+            // Fork builds run on the dev channel, which never polls zed.dev.
+            release_channel::init_test(semver::Version::new(1, 24, 4), ReleaseChannel::Dev, cx);
+            cx.set_global(ForkReleaseOverride(Some(ForkRelease {
+                version: "1.24.4-pdf.1".parse().unwrap(),
+                releases_url: "https://test.example/fork/releases".to_string(),
+            })));
+
+            let clock = Arc::new(FakeSystemClock::new());
+            let release_available = Arc::clone(&release_available);
+            let fake_client_http = FakeHttpClient::create(move |req| {
+                let release_available = release_available.load(atomic::Ordering::Relaxed);
+                let manifest_path = manifest_path.clone();
+                async move {
+                    if req.uri().path() == manifest_path {
+                        let version = if release_available {
+                            "1.24.4-pdf.2"
+                        } else {
+                            "1.24.4-pdf.1"
+                        };
+                        let body = format!(
+                            r#"{{"version":"{version}","url":"https://test.example/fork/releases/download/v{version}/Zed.dmg"}}"#
+                        );
+                        return Ok(Response::builder().status(200).body(body.into()).unwrap());
+                    }
+                    if req.uri().path() == "/fork/releases/download/v1.24.4-pdf.2/Zed.dmg" {
+                        return Ok(Response::builder()
+                            .status(200)
+                            .body("<fake-zed-update>".into())
+                            .unwrap());
+                    }
+                    Ok(Response::builder().status(404).body("".into()).unwrap())
+                }
+            });
+            let client = Client::new(clock, fake_client_http, cx);
+            crate::init(client, cx);
+
+            assert_eq!(
+                release_notes_url(cx).as_deref(),
+                Some("https://test.example/fork/releases/tag/v1.24.4-pdf.1")
+            );
+            assert_eq!(
+                cx.try_global::<remote::ForkRemoteServerRelease>()
+                    .map(|release| release.0.to_string())
+                    .as_deref(),
+                Some("1.24.4-pdf.1"),
+                "remote hosts should get the server of the same fork release"
+            );
+        });
+
+        let auto_updater = cx.update(|cx| AutoUpdater::get(cx).expect("auto updater should exist"));
+        cx.background_executor.run_until_parked();
+        assert_eq!(
+            auto_updater.read_with(cx, |updater, _| updater.status()),
+            AutoUpdateStatus::Idle,
+            "the same fork release is not an update"
+        );
+
+        let tmp_dir = Arc::new(tempdir().unwrap());
+        cx.update(|cx| {
+            let tmp_dir = tmp_dir.clone();
+            cx.set_global(InstallOverride(Rc::new(move |target_path, _cx| {
+                let dest_path = tmp_dir.path().join("zed");
+                std::fs::copy(target_path, &dest_path)?;
+                Ok(Some(dest_path))
+            })));
+        });
+        release_available.store(true, atomic::Ordering::SeqCst);
+        cx.background_executor.advance_clock(POLL_INTERVAL);
+        loop {
+            cx.background_executor.timer(Duration::from_millis(0)).await;
+            cx.run_until_parked();
+            let status = auto_updater.read_with(cx, |updater, _| updater.status());
+            if matches!(
+                status,
+                AutoUpdateStatus::Updated { .. } | AutoUpdateStatus::Errored { .. }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(
+            auto_updater.read_with(cx, |updater, _| updater.status()),
+            AutoUpdateStatus::Updated {
+                version: "1.24.4-pdf.2".parse().unwrap()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp_dir.path().join("zed")).unwrap(),
+            "<fake-zed-update>"
+        );
+
+        // The remote server comes from the same release as the app, without a request.
+        let url = AutoUpdater::get_remote_server_release_url(
+            ReleaseChannel::Stable,
+            Some(semver::Version::new(1, 24, 4)),
+            "linux",
+            "x86_64",
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            url.as_deref(),
+            Some(
+                "https://test.example/fork/releases/download/v1.24.4-pdf.1/zed-remote-server-linux-x86_64.gz"
+            )
+        );
+    }
+
+    #[test]
+    fn test_fork_releases_compare_their_pre_release_part() {
+        let check = |installed: &str, fetched: &str| {
+            AutoUpdater::check_if_fetched_fork_release_is_newer(
+                installed.parse().unwrap(),
+                fetched.to_string(),
+                AutoUpdateStatus::Idle,
+            )
+            .unwrap()
+            .map(|version| version.to_string())
+        };
+        assert_eq!(
+            check("1.24.4-pdf.1", "1.24.4-pdf.2").as_deref(),
+            Some("1.24.4-pdf.2")
+        );
+        assert_eq!(
+            check("1.24.4-pdf.9", "1.24.4-pdf.10").as_deref(),
+            Some("1.24.4-pdf.10")
+        );
+        assert_eq!(
+            check("1.24.4-pdf.3", "1.24.5-pdf.1").as_deref(),
+            Some("1.24.5-pdf.1")
+        );
+        assert_eq!(check("1.24.4-pdf.2", "1.24.4-pdf.2"), None);
+        assert_eq!(check("1.24.4-pdf.2", "1.24.4-pdf.1"), None);
+
+        let after_update = AutoUpdater::check_if_fetched_fork_release_is_newer(
+            "1.24.4-pdf.1".parse().unwrap(),
+            "1.24.4-pdf.2".to_string(),
+            AutoUpdateStatus::Updated {
+                version: "1.24.4-pdf.2".parse().unwrap(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_update, None,
+            "an update that is already installed is not downloaded again"
+        );
     }
 
     #[gpui::test]
