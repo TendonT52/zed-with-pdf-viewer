@@ -6044,6 +6044,91 @@ async fn test_log_store_keys_remote_events_by_primary_kind_on_supplementary_id_c
     });
 }
 
+#[gpui::test]
+async fn test_remote_file_downloads_finish_with_their_content(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.create_dir(Path::new(path!("/code"))).await.unwrap();
+    // Larger than the 1 MiB chunks the host sends.
+    let large: Vec<u8> = (0..2_500_000u32).map(|index| (index % 251) as u8).collect();
+    fs.insert_file(path!("/code/large.bin"), large.clone())
+        .await;
+    fs.insert_file(path!("/code/empty.bin"), Vec::new()).await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .unwrap();
+    let worktree_id = cx.read(|cx| worktree.read(cx).id());
+    cx.executor().run_until_parked();
+
+    let downloaded = project
+        .update(cx, |project, cx| {
+            project.download_file_content(worktree_id, rel_path("large.bin").into(), cx)
+        })
+        .await
+        .unwrap();
+    assert!(
+        downloaded.content == large,
+        "the download should have the whole file"
+    );
+    let file = downloaded
+        .file
+        .expect("the host should describe the file it sent");
+    assert_eq!(file.path, "large.bin");
+    assert!(file.entry_id.is_some() && file.mtime.is_some());
+
+    let downloaded = project
+        .update(cx, |project, cx| {
+            project.download_file_content(worktree_id, rel_path("empty.bin").into(), cx)
+        })
+        .await
+        .unwrap();
+    assert!(downloaded.content.is_empty());
+
+    // The project panel's download writes the file before it reports success.
+    let destination_dir = tempfile::tempdir().unwrap();
+    let destination = destination_dir.path().join("large.bin");
+    project
+        .update(cx, |project, cx| {
+            project.download_file(
+                worktree_id,
+                rel_path("large.bin").into(),
+                destination.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert!(std::fs::read(&destination).unwrap() == large);
+
+    // Downloads are keyed by path, so a second download of a file replaces the first.
+    let first = project.update(cx, |project, cx| {
+        project.download_file_content(worktree_id, rel_path("large.bin").into(), cx)
+    });
+    let second = project.update(cx, |project, cx| {
+        project.download_file_content(worktree_id, rel_path("large.bin").into(), cx)
+    });
+    assert!(first.await.is_err(), "the replaced download should fail");
+    assert!(second.await.unwrap().content == large);
+
+    let error = project
+        .update(cx, |project, cx| {
+            project.download_file_content(worktree_id, rel_path("missing.bin").into(), cx)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing.bin"),
+        "unexpected error: {error:#}"
+    );
+}
+
 pub async fn init_test(
     server_fs: &Arc<FakeFs>,
     cx: &mut TestAppContext,
