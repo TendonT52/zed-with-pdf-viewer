@@ -1365,14 +1365,18 @@ impl LocalWorktree {
                 let defer_watch =
                     force_defer_watch || (scanning_enabled && fs.requires_poll_watcher(&abs_path));
 
+                let is_single_file = snapshot.snapshot.root_dir().is_none();
                 let (events, watcher) = if scanning_enabled && !defer_watch {
-                    fs.watch(&abs_path, FS_WATCH_LATENCY).await
+                    let (events, watcher) = fs.watch(&abs_path, FS_WATCH_LATENCY).await;
+                    if is_single_file {
+                        watch_single_file_directory(watcher.as_ref(), &abs_path);
+                    }
+                    (events, watcher)
                 } else {
                     (Box::pin(stream::pending()) as _, Arc::new(NullWatcher) as _)
                 };
                 let fs_case_sensitive = fs.is_case_sensitive().await;
 
-                let is_single_file = snapshot.snapshot.root_dir().is_none();
                 let mut scanner = BackgroundScanner {
                     fs,
                     fs_case_sensitive,
@@ -4363,6 +4367,22 @@ impl<'a> sum_tree::Dimension<'a, EntrySummary> for PathKey {
     }
 }
 
+/// Watches the directory of a single-file worktree's file as well as the file.
+///
+/// inotify follows a watched file's inode, and tools that save by writing a new
+/// file and renaming it over the old one (LaTeX, Typst, most editors) replace
+/// that inode, so the file's own watch reports the first such save and then
+/// nothing more. The directory's watch survives that; the scanner drops its
+/// events for other files, which lie outside the worktree. Elsewhere watches
+/// follow paths, and a directory's watch would cover its whole subtree.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn watch_single_file_directory(watcher: &dyn Watcher, file_abs_path: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = file_abs_path.parent() {
+        watcher.add(directory).log_err();
+    }
+}
+
 struct BackgroundScanner {
     state: async_lock::Mutex<BackgroundScannerState>,
     fs: Arc<dyn Fs>,
@@ -4538,6 +4558,9 @@ impl BackgroundScanner {
                 .fs
                 .watch(root_abs_path.as_path(), FS_WATCH_LATENCY)
                 .await;
+            if self.is_single_file {
+                watch_single_file_directory(watcher.as_ref(), root_abs_path.as_path());
+            }
             self.watcher = watcher;
             fs_events_rx = Box::pin(events.map(|events| events.into_iter().collect()));
 
